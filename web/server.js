@@ -61,6 +61,18 @@ const SYNC_CACHE_BYTES_MAX = 32 * 1024 * 1024
 // 固定间隔的笨客户端收到 429 往往会更激进地重试,反而放大风暴。
 const SYNC_RPS_WARN = Math.max(0, Number(process.env.OPENTODO_SYNC_RPS_WARN ?? 2) || 0)
 const SYNC_RPS_WINDOW_MS = Math.max(1000, Number(process.env.OPENTODO_SYNC_RPS_WINDOW_MS ?? 30000) || 30000)
+// 单设备 10s 内超过 20 次同步 → 429 + Retry-After: 60。判定发生在鉴权之后、
+// readRawBody 之前:不读 40KB body、不 parse、不 merge、不写盘,直接拒绝。
+// 用于止住「每 160ms 全量推送」这类客户端风暴。
+const SYNC_LIMIT_MAX = Math.max(1, Number(process.env.OPENTODO_SYNC_LIMIT_MAX ?? 20) || 20)
+const SYNC_LIMIT_WINDOW_MS = Math.max(
+  1000,
+  Number(process.env.OPENTODO_SYNC_LIMIT_WINDOW_MS ?? 10000) || 10000,
+)
+const SYNC_LIMIT_RETRY_AFTER = Math.max(
+  1,
+  Number(process.env.OPENTODO_SYNC_LIMIT_RETRY_AFTER ?? 60) || 60,
+)
 
 function ownerToken() {
   if (process.env.OPENTODO_OWNER_TOKEN) return process.env.OPENTODO_OWNER_TOKEN
@@ -262,11 +274,48 @@ function stateEtag(data, st) {
   return `"${rev.toString(16)}-${Math.round(st?.mtimeMs || 0).toString(16)}-${(st?.size || 0).toString(16)}-${(st?.ino || 0).toString(16)}"`
 }
 
-/** /api/sync 去重缓存:key = deviceId + 请求体 sha256。 */
+/**
+ * 去重指纹要忽略的易变字段。同一个逻辑状态在每次推送时 revision / updatedAt
+ * 几乎必然变(客户端还会带 clientTime),拿原始 body 做哈希等于永远命中不了。
+ * 注意:item.updatedAt 也忽略——内容相同的情况下 LWW 选谁都不改变可见状态。
+ */
+const SYNC_DIGEST_IGNORED = new Set(['revision', 'updatedAt', 'listsUpdatedAt', 'clientTime'])
+
+/** 稳定序列化:对象键排序、数组保持顺序(调用方按需先排序)。 */
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value)
+      .filter((k) => !SYNC_DIGEST_IGNORED.has(k))
+      .sort()
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
+/** /api/sync 去重键 = 规范化 state 的 sha256(不看设备、不看 revision/updatedAt/clientTime)。 */
+function stateDigest(state) {
+  const src = state && typeof state === 'object' ? { ...state } : {}
+  const byId = (a, b) => String(a?.id ?? '').localeCompare(String(b?.id ?? ''))
+  const byName = (a, b) => String(a?.name ?? '').localeCompare(String(b?.name ?? ''))
+  const byRename = (a, b) => {
+    const x = `${a?.from ?? ''}\u0000${a?.to ?? ''}\u0000${a?.at ?? ''}`
+    const y = `${b?.from ?? ''}\u0000${b?.to ?? ''}\u0000${b?.at ?? ''}`
+    return x < y ? -1 : x > y ? 1 : 0
+  }
+  if (Array.isArray(src.items)) src.items = [...src.items].sort(byId)
+  if (Array.isArray(src.tombstones)) src.tombstones = [...src.tombstones].sort(byId)
+  if (Array.isArray(src.listTombstones)) src.listTombstones = [...src.listTombstones].sort(byName)
+  if (Array.isArray(src.listRenames)) src.listRenames = [...src.listRenames].sort(byRename)
+  return crypto.createHash('sha256').update(canonicalJson(src)).digest('hex')
+}
+
+/** /api/sync 去重缓存:key = stateDigest(state)。 */
 const syncCache = new Map()
 const syncInflight = new Map()
 const syncDevices = new Map()
-const syncStats = { total: 0, dedup: 0, merged: 0, writes: 0, rpsWarn: 0, lastSyncAt: null }
+const syncLimitHits = new Map()
+const syncStats = { total: 0, dedup: 0, merged: 0, writes: 0, rpsWarn: 0, limited: 0, lastSyncAt: null }
 let syncCacheBytes = 0
 
 /**
@@ -299,6 +348,35 @@ function noteSyncRate(deviceId, now) {
   )
 }
 
+/**
+ * 单设备固定窗口限流:窗口内超过 SYNC_LIMIT_MAX 次即拒绝。
+ * 只按 Bearer 设备 id 计数(浏览器 owner cookie 没有稳定设备键,不做限流);
+ * 日志每窗口最多一条,避免限流本身刷爆日志。
+ */
+function isSyncLimited(deviceId, now) {
+  if (!deviceId) return false
+  let d = syncLimitHits.get(deviceId)
+  if (!d) {
+    d = { hits: [], loggedAt: 0 }
+    syncLimitHits.set(deviceId, d)
+  }
+  d.hits.push(now)
+  const cutoff = now - SYNC_LIMIT_WINDOW_MS
+  let drop = 0
+  while (drop < d.hits.length && d.hits[drop] <= cutoff) drop += 1
+  if (drop) d.hits.splice(0, drop)
+  if (d.hits.length <= SYNC_LIMIT_MAX) return false
+  if (now - d.loggedAt >= SYNC_LIMIT_WINDOW_MS) {
+    d.loggedAt = now
+    console.warn(
+      `[sync_limited] device=${deviceId} requests=${d.hits.length} window=${Math.round(
+        SYNC_LIMIT_WINDOW_MS / 1000,
+      )}s retry_after=${SYNC_LIMIT_RETRY_AFTER}s action=429`,
+    )
+  }
+  return true
+}
+
 function cacheDelete(key) {
   const v = syncCache.get(key)
   if (!v) return
@@ -321,6 +399,9 @@ function pruneSyncCache(now) {
   }
   for (const [id, d] of syncDevices) {
     if (now - (d.hits[d.hits.length - 1] || 0) > SYNC_RPS_WINDOW_MS * 4) syncDevices.delete(id)
+  }
+  for (const [id, d] of syncLimitHits) {
+    if (now - (d.hits[d.hits.length - 1] || 0) > SYNC_LIMIT_WINDOW_MS * 4) syncLimitHits.delete(id)
   }
   while (syncCache.size > SYNC_CACHE_MAX || syncCacheBytes > SYNC_CACHE_BYTES_MAX) {
     const oldest = syncCache.keys().next().value
@@ -590,12 +671,22 @@ const server = http.createServer(async (req, res) => {
         sync_merged: syncStats.merged,
         sync_writes: syncStats.writes,
         sync_rps_warn: syncStats.rpsWarn,
+        sync_limited: syncStats.limited,
+        // 便捷别名:部署验收直接 grep `dedup` / `limited` / `limitMax`。
+        dedup: syncStats.dedup,
+        limited: syncStats.limited,
+        limitMax: SYNC_LIMIT_MAX,
+        limitWindowMs: SYNC_LIMIT_WINDOW_MS,
+        retryAfterS: SYNC_LIMIT_RETRY_AFTER,
         sync: {
           ...syncStats,
           dedupePct: syncStats.total ? Math.round((syncStats.dedup / syncStats.total) * 1000) / 10 : 0,
           windowMs: SYNC_DEDUPE_MS,
           rpsWarnThreshold: SYNC_RPS_WARN,
           rpsWindowMs: SYNC_RPS_WINDOW_MS,
+          limitMax: SYNC_LIMIT_MAX,
+          limitWindowMs: SYNC_LIMIT_WINDOW_MS,
+          retryAfterS: SYNC_LIMIT_RETRY_AFTER,
         },
       })
     }
@@ -657,39 +748,32 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/sync' && req.method === 'POST') {
+      // Bearer 令牌无效(典型:设备已被吊销)→ 401;语义比 403 准确,
+      // 也便于验收脚本区分「设备被拒」和「没有站长权限」。同样在读 body 之前。
+      if (String(req.headers.authorization || '').startsWith('Bearer ') && !scope.device) {
+        return send(res, 401, { error: '设备令牌无效或已吊销' })
+      }
       if (!scope.owner) return send(res, 403, { error: '仅站长可用' })
       if (scope.viewing) return send(res, 403, { error: '查看访客时不能同步' })
 
-      // 先按原始字节做哈希,并从 body 头部抠 deviceId:命中缓存时完全不用
-      // JSON.parse 整份 40KB state(风暴里 96% 的请求走这条路径)。
-      const raw = await readRawBody(req)
-      const hash = crypto.createHash('sha256').update(raw).digest('hex')
       const now = Date.now()
       syncStats.total += 1
       syncStats.lastSyncAt = new Date(now).toISOString()
 
+      // 同一设备 10s >20 次:直接 429,不读 body、不 parse、不 merge、不写盘。
+      // 必须放在 readRawBody 之前,否则 40KB 上行和 JSON.parse 仍会消耗 CPU/带宽。
       const authId = scope.device?.id ? String(scope.device.id).slice(0, 80) : null
-      const fastId = authId || fastDeviceId(raw)
-      if (fastId) noteSyncRate(fastId, now)
-
-      /** 命中条件:同 id + 同 hash、5s 内、且数据文件没被别的端点改过。 */
-      const lookup = (id) => {
-        if (!id || SYNC_DEDUPE_MS <= 0) return null
-        const k = `${id}:${hash}`
-        const c = syncCache.get(k)
-        if (c && now - c.at < SYNC_DEDUPE_MS && sameStamp(c.stamp, fileStamp(scope.file))) return { hit: c }
-        const p = syncInflight.get(k)
-        if (p && now - p.at < SYNC_DEDUPE_MS) return { pending: p }
-        return null
+      if (isSyncLimited(authId, now)) {
+        syncStats.limited += 1
+        return send(
+          res,
+          429,
+          { error: '同步过于频繁,请稍后重试', retryAfter: SYNC_LIMIT_RETRY_AFTER },
+          { 'Retry-After': String(SYNC_LIMIT_RETRY_AFTER), Connection: 'close' },
+        )
       }
 
-      // 同一设备 + 同一 body,5s 内且 todos.json 没被别人改过 → 去重。
-      // 不读文件内容、不拿锁、不 merge、不写盘,直接回上次响应。
-      const pre = lookup(fastId)
-      if (pre) {
-        syncStats.dedup += 1
-        return syncPayload(res, pre.hit || (await pre.pending.promise), { dedup: true })
-      }
+      const raw = await readRawBody(req)
 
       let body
       try {
@@ -705,17 +789,30 @@ const server = http.createServer(async (req, res) => {
         return send(res, 413, { error: '待办数量超过上限' })
       }
 
-      const deviceId = String(body.deviceId || fastId || 'unknown').slice(0, 80)
-      if (!fastId) noteSyncRate(deviceId, now)
-      const key = `${deviceId}:${hash}`
+      // 速率告警仍按设备维度统计(限流已经在读 body 之前按 Bearer 设备做过)。
+      const deviceId = String(body.deviceId || authId || fastDeviceId(raw) || 'unknown').slice(0, 80)
+      noteSyncRate(deviceId, now)
 
-      // 令牌/头部里的 id 与 body 不一致(异常客户端):按真实 deviceId 再查一次。
-      if (deviceId !== fastId) {
-        const again = lookup(deviceId)
-        if (again) {
-          syncStats.dedup += 1
-          return syncPayload(res, again.hit || (await again.pending.promise), { dedup: true })
-        }
+      // 去重键 = 规范化 state 的 sha256。客户端每次推送都会刷新 revision/updatedAt,
+      // 用原始 body 永远命中不了;规范化后「只改时间戳」的重复推送也能直接复用上次响应。
+      const key = stateDigest(state)
+
+      /** 命中条件:同规范化 state、5s 内、且数据文件没被别的端点改过。 */
+      const lookup = () => {
+        if (SYNC_DEDUPE_MS <= 0) return null
+        const c = syncCache.get(key)
+        if (c && now - c.at < SYNC_DEDUPE_MS && sameStamp(c.stamp, fileStamp(scope.file))) return { hit: c }
+        const p = syncInflight.get(key)
+        if (p && now - p.at < SYNC_DEDUPE_MS) return { pending: p }
+        return null
+      }
+
+      // 同一份逻辑 state,5s 内且 todos.json 没被别人改过 → 去重。
+      // 不读文件内容、不拿锁、不 merge、不写盘,直接回上次响应。
+      const pre = lookup()
+      if (pre) {
+        syncStats.dedup += 1
+        return syncPayload(res, pre.hit || (await pre.pending.promise), { dedup: true })
       }
 
       syncStats.merged += 1

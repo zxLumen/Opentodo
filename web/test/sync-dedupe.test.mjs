@@ -222,3 +222,101 @@ test('/api/sync:单设备 >2rps 持续窗口只 warn,不返回 429', async () =>
     assert.ok(health.sync_rps_warn >= 1)
   })
 })
+
+test('/api/sync:仅 updatedAt/revision 不同的同逻辑 state 也去重', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+  const hash0 = fileHash(file)
+
+  await withServer(file, async (base) => {
+    const first = await sync(base, fixture())
+    assert.equal(first.status, 200)
+    assert.equal(first.headers.get('x-opentodo-dedup'), '0')
+    await first.arrayBuffer()
+
+    // 只改顶层 revision/updatedAt 与条目的 updatedAt:逻辑内容完全一样
+    const touched = fixture()
+    touched.revision = 99
+    touched.updatedAt = '2026-02-02T00:00:00.000Z'
+    touched.listsUpdatedAt = '2026-02-02T00:00:00.000Z'
+    touched.items = [item('a1', '原内容', '2026-02-02T00:00:00.000Z')]
+
+    const second = await sync(base, touched)
+    assert.equal(second.status, 200)
+    assert.equal(second.headers.get('x-opentodo-dedup'), '1')
+    const secondBody = await second.json()
+    assert.equal(secondBody.changed, false)
+    assert.equal(secondBody.revision, 50)
+
+    // 去重命中不 merge、不写盘
+    assert.equal(fileHash(file), hash0)
+    const health = await (await fetch(`${base}/api/health`)).json()
+    assert.equal(health.sync_dedup, 1)
+    assert.equal(health.sync_merged, 1)
+    assert.equal(health.sync_writes, 0)
+  })
+})
+
+test('/api/sync:单设备窗口内超限返回 429,且在 parse 之前拒绝', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+  const hash0 = fileHash(file)
+
+  await withServer(
+    file,
+    async (base) => {
+      // 先配对一台设备,拿 Bearer 令牌(生产风暴走的就是这条鉴权路径)
+      const pairRes = await fetch(`${base}/api/devices/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...COOKIE },
+        body: JSON.stringify({ ownerToken: 'test-owner', name: 'storm-test' }),
+      })
+      assert.equal(pairRes.status, 200)
+      const { deviceId, deviceToken } = await pairRes.json()
+      const headers = {
+        'Content-Type': 'application/json',
+        ...COOKIE,
+        authorization: `Bearer ${deviceToken}`,
+      }
+      const sendSync = (body) =>
+        fetch(`${base}/api/sync`, { method: 'POST', headers, body: JSON.stringify(body) })
+
+      // 限流阈值设为 3 次/1s:前 3 次正常(同 body 走去重,但都计入窗口)
+      for (let i = 0; i < 3; i++) {
+        const r = await sendSync({ deviceId, state: fixture() })
+        assert.equal(r.status, 200)
+        await r.arrayBuffer()
+      }
+
+      // 第 4 次故意发坏 JSON:若服务端先 parse 会回 400;回 429 证明在 readRawBody/parse 之前拒绝
+      const limited = await fetch(`${base}/api/sync`, {
+        method: 'POST',
+        headers,
+        body: '{not-json',
+      })
+      assert.equal(limited.status, 429)
+      assert.equal(limited.headers.get('retry-after'), '60')
+      const limitedBody = await limited.json()
+      assert.equal(limitedBody.retryAfter, 60)
+
+      // 被限流的请求不 merge、不写盘
+      assert.equal(fileHash(file), hash0)
+      const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+      assert.equal(onDisk.revision, 50)
+
+      const health = await (await fetch(`${base}/api/health`)).json()
+      assert.equal(health.sync_limited, 1)
+      assert.equal(health.sync_total, 4)
+      assert.equal(health.sync_writes, 0)
+      assert.equal(health.sync.limitMax, 3)
+      assert.equal(health.sync.retryAfterS, 60)
+    },
+    {
+      OPENTODO_SYNC_LIMIT_MAX: '3',
+      OPENTODO_SYNC_LIMIT_WINDOW_MS: '1000',
+      OPENTODO_SYNC_LIMIT_RETRY_AFTER: '60',
+    },
+  )
+})
