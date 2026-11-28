@@ -61,10 +61,11 @@ const SYNC_CACHE_BYTES_MAX = 32 * 1024 * 1024
 // 固定间隔的笨客户端收到 429 往往会更激进地重试,反而放大风暴。
 const SYNC_RPS_WARN = Math.max(0, Number(process.env.OPENTODO_SYNC_RPS_WARN ?? 2) || 0)
 const SYNC_RPS_WINDOW_MS = Math.max(1000, Number(process.env.OPENTODO_SYNC_RPS_WINDOW_MS ?? 30000) || 30000)
-// 单设备 10s 内超过 20 次同步 → 429 + Retry-After: 60。判定发生在鉴权之后、
-// readRawBody 之前:不读 40KB body、不 parse、不 merge、不写盘,直接拒绝。
-// 用于止住「每 160ms 全量推送」这类客户端风暴。
-const SYNC_LIMIT_MAX = Math.max(1, Number(process.env.OPENTODO_SYNC_LIMIT_MAX ?? 20) || 20)
+// 单设备 10s 内超过 60 次同步 → 429 + Retry-After。判定发生在鉴权之后、
+// readRawBody 之前:不 parse、不 merge、不写盘;但会把 body 排空后再响应,
+// 否则上游提前关连接会让 Caddy 写 40KB 请求体时 broken pipe→502。
+// 阈值 60 高于实测正常流量(单设备 21 次/10s),只用于止住「每 160ms 全量推送」这类风暴。
+const SYNC_LIMIT_MAX = Math.max(1, Number(process.env.OPENTODO_SYNC_LIMIT_MAX ?? 60) || 60)
 const SYNC_LIMIT_WINDOW_MS = Math.max(
   1000,
   Number(process.env.OPENTODO_SYNC_LIMIT_WINDOW_MS ?? 10000) || 10000,
@@ -72,6 +73,11 @@ const SYNC_LIMIT_WINDOW_MS = Math.max(
 const SYNC_LIMIT_RETRY_AFTER = Math.max(
   1,
   Number(process.env.OPENTODO_SYNC_LIMIT_RETRY_AFTER ?? 60) || 60,
+)
+// 连续超限设备按 60s → 120s → 240s … 指数退避,封顶 15 分钟。
+const SYNC_LIMIT_BACKOFF_MAX = Math.max(
+  SYNC_LIMIT_RETRY_AFTER,
+  Number(process.env.OPENTODO_SYNC_LIMIT_BACKOFF_MAX ?? 900) || 900,
 )
 
 function ownerToken() {
@@ -352,12 +358,14 @@ function noteSyncRate(deviceId, now) {
  * 单设备固定窗口限流:窗口内超过 SYNC_LIMIT_MAX 次即拒绝。
  * 只按 Bearer 设备 id 计数(浏览器 owner cookie 没有稳定设备键,不做限流);
  * 日志每窗口最多一条,避免限流本身刷爆日志。
+ * 返回 0 表示放行;否则返回本次应使用的 Retry-After 秒数。
+ * 连续超限(每次 429)指数加倍,窗口内重新放行后归零。
  */
 function isSyncLimited(deviceId, now) {
-  if (!deviceId) return false
+  if (!deviceId) return 0
   let d = syncLimitHits.get(deviceId)
   if (!d) {
-    d = { hits: [], loggedAt: 0 }
+    d = { hits: [], loggedAt: 0, strikes: 0 }
     syncLimitHits.set(deviceId, d)
   }
   d.hits.push(now)
@@ -365,14 +373,40 @@ function isSyncLimited(deviceId, now) {
   let drop = 0
   while (drop < d.hits.length && d.hits[drop] <= cutoff) drop += 1
   if (drop) d.hits.splice(0, drop)
-  if (d.hits.length <= SYNC_LIMIT_MAX) return false
+  if (d.hits.length <= SYNC_LIMIT_MAX) {
+    d.strikes = 0
+    return 0
+  }
+  d.strikes = Math.min(d.strikes + 1, 16)
+  const retryAfter = Math.min(
+    SYNC_LIMIT_RETRY_AFTER * 2 ** (d.strikes - 1),
+    SYNC_LIMIT_BACKOFF_MAX,
+  )
   if (now - d.loggedAt >= SYNC_LIMIT_WINDOW_MS) {
     d.loggedAt = now
     console.warn(
       `[sync_limited] device=${deviceId} requests=${d.hits.length} window=${Math.round(
         SYNC_LIMIT_WINDOW_MS / 1000,
-      )}s retry_after=${SYNC_LIMIT_RETRY_AFTER}s action=429`,
+      )}s strikes=${d.strikes} retry_after=${retryAfter}s action=429`,
     )
+  }
+  return retryAfter
+}
+
+/**
+ * 429 响应前把请求体读掉再关/复用连接。
+ * 不排空就直接响应并断连,Caddy 仍在校验/转发 40KB 上行时就会
+ * `write: broken pipe` → 对客户端表现为 502。最多读 1MiB,超出则强制关连接。
+ */
+async function drainBody(req, limitBytes = 1024 * 1024) {
+  let seen = 0
+  try {
+    for await (const chunk of req) {
+      seen += chunk.length
+      if (seen > limitBytes) return false
+    }
+  } catch {
+    return false
   }
   return true
 }
@@ -678,6 +712,7 @@ const server = http.createServer(async (req, res) => {
         limitMax: SYNC_LIMIT_MAX,
         limitWindowMs: SYNC_LIMIT_WINDOW_MS,
         retryAfterS: SYNC_LIMIT_RETRY_AFTER,
+        limitBackoffMaxS: SYNC_LIMIT_BACKOFF_MAX,
         sync: {
           ...syncStats,
           dedupePct: syncStats.total ? Math.round((syncStats.dedup / syncStats.total) * 1000) / 10 : 0,
@@ -687,6 +722,7 @@ const server = http.createServer(async (req, res) => {
           limitMax: SYNC_LIMIT_MAX,
           limitWindowMs: SYNC_LIMIT_WINDOW_MS,
           retryAfterS: SYNC_LIMIT_RETRY_AFTER,
+          limitBackoffMaxS: SYNC_LIMIT_BACKOFF_MAX,
         },
       })
     }
@@ -760,16 +796,22 @@ const server = http.createServer(async (req, res) => {
       syncStats.total += 1
       syncStats.lastSyncAt = new Date(now).toISOString()
 
-      // 同一设备 10s >20 次:直接 429,不读 body、不 parse、不 merge、不写盘。
-      // 必须放在 readRawBody 之前,否则 40KB 上行和 JSON.parse 仍会消耗 CPU/带宽。
+      // 同一设备 10s >60 次:排空 body 后 429,不 parse、不 merge、不写盘。
+      // 阈值高于实测正常流量(21 次/10s),只对真正的推送风暴生效;
+      // 连续超限的设备 Retry-After 指数退避,避免笨客户端越挫越勇。
       const authId = scope.device?.id ? String(scope.device.id).slice(0, 80) : null
-      if (isSyncLimited(authId, now)) {
+      const retryAfter = isSyncLimited(authId, now)
+      if (retryAfter > 0) {
         syncStats.limited += 1
+        const drained = await drainBody(req)
         return send(
           res,
           429,
-          { error: '同步过于频繁,请稍后重试', retryAfter: SYNC_LIMIT_RETRY_AFTER },
-          { 'Retry-After': String(SYNC_LIMIT_RETRY_AFTER), Connection: 'close' },
+          { error: '同步过于频繁,请稍后重试', retryAfter },
+          {
+            'Retry-After': String(retryAfter),
+            ...(drained ? {} : { Connection: 'close' }),
+          },
         )
       }
 

@@ -320,3 +320,75 @@ test('/api/sync:单设备窗口内超限返回 429,且在 parse 之前拒绝', a
     },
   )
 })
+
+test('/api/sync:连续超限 Retry-After 指数退避,重新放行后归零', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+
+  await withServer(
+    file,
+    async (base) => {
+      const pairRes = await fetch(`${base}/api/devices/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...COOKIE },
+        body: JSON.stringify({ ownerToken: 'test-owner', name: 'backoff-test' }),
+      })
+      assert.equal(pairRes.status, 200)
+      const { deviceId, deviceToken } = await pairRes.json()
+      const headers = {
+        'Content-Type': 'application/json',
+        ...COOKIE,
+        authorization: `Bearer ${deviceToken}`,
+      }
+      const sendSync = (body) =>
+        fetch(`${base}/api/sync`, { method: 'POST', headers, body: JSON.stringify(body) })
+
+      for (let i = 0; i < 2; i++) {
+        const r = await sendSync({ deviceId, state: fixture() })
+        assert.equal(r.status, 200)
+        await r.arrayBuffer()
+      }
+
+      // 第 3/4/5 次:60 → 120 → 240,而不是固定 60
+      const retries = []
+      for (let i = 0; i < 3; i++) {
+        const r = await sendSync({ deviceId, state: fixture() })
+        assert.equal(r.status, 429)
+        retries.push(Number(r.headers.get('retry-after')))
+        const b = await r.json()
+        assert.equal(b.retryAfter, retries[i])
+      }
+      assert.deepEqual(retries, [60, 120, 240])
+
+      // 等窗口过去再正常同步:应放行,并把连续超限计数清零
+      await new Promise((r) => setTimeout(r, 1200))
+      const ok = await sendSync({ deviceId, state: fixture() })
+      assert.equal(ok.status, 200)
+      await ok.arrayBuffer()
+
+      // 归零后再次超限,首个 429 回到基础值 60
+      // (上一条 200 已占掉窗口内 1 次,阈值 2,所以只需再 1 条就超限)
+      for (let i = 0; i < 1; i++) {
+        const r = await sendSync({ deviceId, state: fixture() })
+        assert.equal(r.status, 200)
+        await r.arrayBuffer()
+      }
+      const again = await sendSync({ deviceId, state: fixture() })
+      assert.equal(again.status, 429)
+      assert.equal(again.headers.get('retry-after'), '60')
+      await again.arrayBuffer()
+
+      const health = await (await fetch(`${base}/api/health`)).json()
+      assert.equal(health.sync_limited, 4)
+      assert.equal(health.sync.limitMax, 2)
+      assert.equal(health.sync.retryAfterS, 60)
+      assert.equal(health.sync.limitBackoffMaxS, 900)
+    },
+    {
+      OPENTODO_SYNC_LIMIT_MAX: '2',
+      OPENTODO_SYNC_LIMIT_WINDOW_MS: '1000',
+      OPENTODO_SYNC_LIMIT_RETRY_AFTER: '60',
+    },
+  )
+})
