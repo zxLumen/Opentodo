@@ -220,7 +220,7 @@ test('/api/sync:单设备 >2rps 持续窗口只 warn,不返回 429', async () =>
     assert.match(getStderr(), /\[sync_rps_warn\] device=dev-a rps=\d+\.\d+ .*action=log_only/)
     const health = await (await fetch(`${base}/api/health`)).json()
     assert.ok(health.sync_rps_warn >= 1)
-  })
+  }, { OPENTODO_SYNC_LIMIT_MAX: '1000' })
 })
 
 test('/api/sync:仅 updatedAt/revision 不同的同逻辑 state 也去重', async () => {
@@ -391,4 +391,105 @@ test('/api/sync:连续超限 Retry-After 指数退避,重新放行后归零', as
       OPENTODO_SYNC_LIMIT_RETRY_AFTER: '60',
     },
   )
+})
+
+test('/api/sync:顶层易变元数据(syncedAt/ts)不再把去重冲成 0', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+  const hash0 = fileHash(file)
+
+  await withServer(file, async (base) => {
+    const first = await sync(base, { ...fixture(), syncedAt: '2026-01-01T00:00:00.000Z', ts: 1 })
+    assert.equal(first.status, 200)
+    assert.equal(first.headers.get('x-opentodo-dedup'), '0')
+    await first.arrayBuffer()
+
+    const second = await sync(base, { ...fixture(), syncedAt: '2026-01-01T00:00:05.000Z', ts: 2 })
+    assert.equal(second.status, 200)
+    assert.equal(second.headers.get('x-opentodo-dedup'), '1')
+    assert.equal((await second.json()).changed, false)
+
+    assert.equal(fileHash(file), hash0)
+    const health = await (await fetch(`${base}/api/health`)).json()
+    assert.equal(health.sync_dedup, 1)
+    assert.equal(health.sync_merged, 1)
+  })
+})
+
+test('/api/sync:去重窗口内持续同 state 会滑动 TTL,不每 5s 重新 merge', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+
+  await withServer(file, async (base) => {
+    const state = fixture()
+    const statuses = []
+    for (let i = 0; i < 7; i++) {
+      const r = await sync(base, state)
+      statuses.push(r.headers.get('x-opentodo-dedup'))
+      await r.arrayBuffer()
+      if (i < 6) await new Promise((r2) => setTimeout(r2, DEDUPE_MS / 3))
+    }
+    assert.deepEqual(statuses, ['0', '1', '1', '1', '1', '1', '1'])
+    const health = await (await fetch(`${base}/api/health`)).json()
+    assert.equal(health.sync_merged, 1)
+    assert.equal(health.sync_dedup, 6)
+  })
+})
+
+test('/api/sync:默认单设备 1 次/5s,第二次立即 429 且不读 body/不写盘', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+  const hash0 = fileHash(file)
+
+  await withServer(file, async (base) => {
+    const pairRes = await fetch(`${base}/api/devices/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...COOKIE },
+      body: JSON.stringify({ ownerToken: 'test-owner', name: 'rate-1-per-5s' }),
+    })
+    assert.equal(pairRes.status, 200)
+    const { deviceId, deviceToken } = await pairRes.json()
+    const headers = {
+      'Content-Type': 'application/json',
+      ...COOKIE,
+      authorization: `Bearer ${deviceToken}`,
+    }
+    const sendSync = (body) =>
+      fetch(`${base}/api/sync`, { method: 'POST', headers, body: JSON.stringify(body) })
+
+    const first = await sendSync({ deviceId, state: fixture() })
+    assert.equal(first.status, 200)
+    await first.arrayBuffer()
+
+    // 故意发坏 JSON:若服务端先 parse 会回 400;回 429 证明在 readRawBody/parse 之前拒绝
+    const limited = await fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers,
+      body: '{not-json',
+    })
+    assert.equal(limited.status, 429)
+    assert.equal(limited.headers.get('retry-after'), '60')
+    assert.equal(limited.headers.get('connection'), 'close')
+    assert.equal((await limited.json()).retryAfter, 60)
+
+    assert.equal(fileHash(file), hash0)
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(onDisk.revision, 50)
+
+    const health = await (await fetch(`${base}/api/health`, { headers: COOKIE })).json()
+    assert.equal(health.limitMax, 1)
+    assert.equal(health.limitWindowMs, 5000)
+    assert.equal(health.sync_total, 2)
+    assert.equal(health.sync_limited, 1)
+    assert.equal(health.sync_writes, 0)
+    const dev = health.devices.find((d) => d.id === deviceId)
+    assert.ok(dev, 'health 应包含 per-device 速率')
+    assert.equal(dev.total, 2)
+    assert.equal(dev.limited, 1)
+    assert.ok(dev.rps > 0)
+    assert.equal(dev.name, 'rate-1-per-5s')
+  })
 })
