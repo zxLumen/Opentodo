@@ -388,6 +388,7 @@ test('/api/sync:连续超限 Retry-After 指数退避,重新放行后归零', as
     {
       OPENTODO_SYNC_LIMIT_MAX: '2',
       OPENTODO_SYNC_LIMIT_WINDOW_MS: '1000',
+      OPENTODO_SYNC_LIMIT_10S_MAX: '1000',
       OPENTODO_SYNC_LIMIT_RETRY_AFTER: '60',
     },
   )
@@ -472,7 +473,7 @@ test('/api/sync:默认单设备 1 次/5s,第二次立即 429 且不读 body/不�
     })
     assert.equal(limited.status, 429)
     assert.equal(limited.headers.get('retry-after'), '60')
-    assert.notEqual(limited.headers.get('connection'), 'close')
+    assert.equal(limited.headers.get('connection'), 'close')
     assert.equal((await limited.json()).retryAfter, 60)
 
     assert.equal(fileHash(file), hash0)
@@ -535,5 +536,72 @@ test('/api/sync:1 次/5s 下第 2 次放行仍能命中 30s 去重缓存', async
       assert.equal(health.sync_dedup, 1)
     },
     { OPENTODO_SYNC_DEDUPE_MS: '30000' },
+  )
+})
+
+test('/api/sync:10s 窗口 >6 次触发 429(第二道闸)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+
+  await withServer(
+    file,
+    async (base) => {
+      const pairRes = await fetch(`${base}/api/devices/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...COOKIE },
+        body: JSON.stringify({ ownerToken: 'test-owner', name: 'ten-second-cap' }),
+      })
+      const { deviceId, deviceToken } = await pairRes.json()
+      const headers = {
+        'Content-Type': 'application/json',
+        ...COOKIE,
+        authorization: `Bearer ${deviceToken}`,
+      }
+      const statuses = []
+      for (let i = 0; i < 7; i++) {
+        const r = await fetch(`${base}/api/sync`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ deviceId, state: fixture() }),
+        })
+        statuses.push(r.status)
+        await r.arrayBuffer()
+        await new Promise((r2) => setTimeout(r2, 50))
+      }
+      assert.deepEqual(statuses, [200, 200, 200, 200, 200, 200, 429])
+      const health = await (await fetch(`${base}/api/health`, { headers: COOKIE })).json()
+      assert.equal(health.limit10sMax, 6)
+      assert.equal(health.limitedTop[0].limited, 1)
+    },
+    {
+      OPENTODO_SYNC_LIMIT_MAX: '100',
+      OPENTODO_SYNC_LIMIT_10S_MAX: '6',
+      OPENTODO_SYNC_DEDUPE_MS: '0',
+    },
+  )
+})
+
+test('/api/sync:debug 差异探针能打印未忽略的游走字段', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+
+  await withServer(
+    file,
+    async (base, getStderr) => {
+      const a = await sync(base, { ...fixture(), mysterySeq: 1 })
+      assert.equal(a.status, 200)
+      await a.arrayBuffer()
+      const b = await sync(base, { ...fixture(), mysterySeq: 2 })
+      assert.equal(b.status, 200)
+      await b.arrayBuffer()
+      await new Promise((r) => setTimeout(r, 150))
+      assert.match(getStderr(), /\[sync_digest_diff\].*state\.mysterySeq/)
+      const health = await (await fetch(`${base}/api/health`, { headers: COOKIE })).json()
+      const dev = health.devices.find((d) => d.id === 'dev-a')
+      assert.ok(dev?.lastDigestDiff?.some((p) => p.includes('mysterySeq')))
+    },
+    { OPENTODO_SYNC_DEBUG: '1', OPENTODO_SYNC_DEDUPE_MS: '0' },
   )
 })

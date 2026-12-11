@@ -54,18 +54,18 @@ const VISITOR_AI = process.env.OPENTODO_VISITOR_AI !== '0'
 // 同一份规范化 state 的去重窗口。0 = 关闭(退回旧行为)。
 // 客户端若每 200ms 全量推一次,服务端只做第一次合并,其余直接复用上次响应:
 // 不读文件、不拿锁、不写盘、不做 merge。
-// 注意:必须**长于**单设备限流窗口(5s),否则 1 次/5s 的客户端每次都被 429,
-// 放行时缓存刚好过期,dedup 又会恒为 0。这里给 30s;命中会滑动续期。
-const SYNC_DEDUPE_MS = Math.max(0, Number(process.env.OPENTODO_SYNC_DEDUPE_MS ?? 30000) || 0)
+// 注意:必须**长于**单设备放行间隔(5s)和真实客户端 45s 退避;这里给 10 分钟,
+// 只要 todos.json 指纹没变,同一逻辑 state 就一直命中。命中会滑动续期。
+const SYNC_DEDUPE_MS = Math.max(0, Number(process.env.OPENTODO_SYNC_DEDUPE_MS ?? 600000) || 0)
 const SYNC_CACHE_MAX = 128
 const SYNC_CACHE_BYTES_MAX = 32 * 1024 * 1024
 // 单设备持续 >2 rps 只记 warn(30s 窗口),**不返回 429、不吊销 token**:
 // 固定间隔的笨客户端收到 429 往往会更激进地重试,反而放大风暴。
 const SYNC_RPS_WARN = Math.max(0, Number(process.env.OPENTODO_SYNC_RPS_WARN ?? 2) || 0)
 const SYNC_RPS_WINDOW_MS = Math.max(1000, Number(process.env.OPENTODO_SYNC_RPS_WINDOW_MS ?? 30000) || 30000)
-// 单设备 5s 内只放行 1 次同步 → 429 + Retry-After。判定发生在鉴权之后、
-// readRawBody 之前:不 parse、不 merge、不写盘;body 只用 req.resume()
-// 异步丢弃(不 await),兼顾「不读进应用」与「Caddy 不 broken pipe→502」。
+// 单设备 5s 内只放行 1 次同步(另加 10s >6 次的第二道闸)→ 429 + Retry-After。
+// 判定发生在鉴权之后、readRawBody 之前:不 parse、不 merge、不写盘。
+// 429 直接 Connection: close,延迟 50ms end 让 Caddy 写完在途 body,避免 502。
 // 这是 2026-12-11 风暴后的硬闸:客户端每次推 40KB,先止血再谈实时性。
 // 正常 Mac/iOS 的同步由本地变更防抖 + 45s 轮询触发,5s 一次足够。
 const SYNC_LIMIT_MAX = Math.max(1, Number(process.env.OPENTODO_SYNC_LIMIT_MAX ?? 1) || 1)
@@ -81,6 +81,25 @@ const SYNC_LIMIT_RETRY_AFTER = Math.max(
 const SYNC_LIMIT_BACKOFF_MAX = Math.max(
   SYNC_LIMIT_RETRY_AFTER,
   Number(process.env.OPENTODO_SYNC_LIMIT_BACKOFF_MAX ?? 900) || 900,
+)
+// 10s 窗口 >6 次也直接 429(第二道闸,防 5s 窗口被边界绕过)。
+// 10 分钟最多放行 6 次是「客户端无视 429」时的兜底开关,默认 0=关闭;
+// 正常客户端每 5s 一次不会被它挡住,只有持续风暴才需要把它设成 6。
+const SYNC_LIMIT_10S_MAX = Math.max(
+  1,
+  Number(process.env.OPENTODO_SYNC_LIMIT_10S_MAX ?? 6) || 6,
+)
+const SYNC_LIMIT_10S_WINDOW_MS = 10000
+const SYNC_ACCEPT_MAX_10MIN = Math.max(
+  0,
+  Number(process.env.OPENTODO_SYNC_ACCEPT_MAX_10MIN ?? 0) || 0,
+)
+const SYNC_ACCEPT_WINDOW_MS = 10 * 60 * 1000
+// 429 用 Connection: close,但不立即断:等 Caddy 把已在途的 40KB body 写完
+// (默认 50ms)再 end,避免 broken pipe→502。期间应用层不读 body。
+const SYNC_429_CLOSE_GRACE_MS = Math.max(
+  0,
+  Number(process.env.OPENTODO_SYNC_429_CLOSE_GRACE_MS ?? 50) || 0,
 )
 
 function ownerToken() {
@@ -313,6 +332,39 @@ const SYNC_DIGEST_IGNORED = new Set([
   'ts',
 ])
 
+// 定位用:开启后对「同一设备相邻两次 stateDigest 不同」的请求做字段级 diff,
+// 每设备最多 10s 一条,只打印路径、不打印内容。生产靠它抓客户端每次游走的字段。
+const SYNC_DEBUG = process.env.OPENTODO_SYNC_DEBUG === '1'
+const syncLastState = new Map()
+
+/** 递归列出 a→b 变化的字段路径;items/tombstones 按 id 对齐,避免数组顺序噪声。 */
+function stateDiffPaths(a, b, path, out, limit = 16) {
+  if (out.length >= limit || a === b) return
+  if (a == null || b == null || typeof a !== 'object' || typeof b !== 'object') {
+    out.push(path)
+    return
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b)) {
+      out.push(path)
+      return
+    }
+    const keyOf = (x, i) =>
+      x && typeof x === 'object' && typeof x.id === 'string' ? `id:${x.id}` : `#${i}`
+    const am = new Map(a.map((x, i) => [keyOf(x, i), x]))
+    const bm = new Map(b.map((x, i) => [keyOf(x, i), x]))
+    for (const k of new Set([...am.keys(), ...bm.keys()])) {
+      stateDiffPaths(am.get(k), bm.get(k), `${path}[${k}]`, out, limit)
+      if (out.length >= limit) return
+    }
+    return
+  }
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    stateDiffPaths(a[k], b[k], `${path}.${k}`, out, limit)
+    if (out.length >= limit) return
+  }
+}
+
 /** 稳定序列化:对象键排序、数组保持顺序(调用方按需先排序)。 */
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
@@ -372,6 +424,9 @@ function noteDeviceRequest(deviceId, now, name = null) {
       dedup: 0,
       merged: 0,
       lastAt: 0,
+      lastRps: 0,
+      debugLoggedAt: 0,
+      lastDigestDiff: null,
     }
     syncDevices.set(deviceId, d)
   }
@@ -384,6 +439,7 @@ function noteDeviceRequest(deviceId, now, name = null) {
   while (drop < d.hits.length && d.hits[drop] < cutoff) drop += 1
   if (drop) d.hits.splice(0, drop)
   if (d.hits.length > 10000) d.hits.splice(0, d.hits.length - 10000)
+  d.lastRps = deviceRps(d, now)
   return d
 }
 
@@ -415,26 +471,42 @@ function deviceRps(d, now) {
 }
 
 /**
- * 单设备固定窗口限流:窗口内超过 SYNC_LIMIT_MAX 次即拒绝。
- * 只按 Bearer 设备 id 计数(浏览器 owner cookie 没有稳定设备键,不做限流);
- * 日志每窗口最多一条,避免限流本身刷爆日志。
- * 返回 0 表示放行;否则返回本次应使用的 Retry-After 秒数。
- * 连续超限(每次 429)指数加倍,窗口内重新放行后归零。
+ * 单设备限流:
+ *   1) 5s 窗口内 >SYNC_LIMIT_MAX(默认 1)次;
+ *   2) 10s 窗口内 >SYNC_LIMIT_10S_MAX(默认 6)次;
+ *   3) 可选兜底:10 分钟内放行 >SYNC_ACCEPT_MAX_10MIN(默认 0=关)。
+ * 被拒绝的请求也计入 1)/2) 窗口,持续风暴时窗口一直满。
+ * 只按 Bearer 设备 id 计数;返回 0=放行,否则返回 Retry-After 秒数。
+ * 连续超限指数退避 60→120→…→900s,重新放行后 strikes 归零。
  */
 function isSyncLimited(deviceId, now) {
   if (!deviceId) return 0
   let d = syncLimitHits.get(deviceId)
   if (!d) {
-    d = { hits: [], loggedAt: 0, strikes: 0 }
+    d = { hits: [], accepted: [], loggedAt: 0, strikes: 0 }
     syncLimitHits.set(deviceId, d)
   }
   d.hits.push(now)
-  const cutoff = now - SYNC_LIMIT_WINDOW_MS
+  const cutoff10 = now - SYNC_LIMIT_10S_WINDOW_MS
   let drop = 0
-  while (drop < d.hits.length && d.hits[drop] <= cutoff) drop += 1
+  while (drop < d.hits.length && d.hits[drop] <= cutoff10) drop += 1
   if (drop) d.hits.splice(0, drop)
-  if (d.hits.length <= SYNC_LIMIT_MAX) {
+  const cutoff5 = now - SYNC_LIMIT_WINDOW_MS
+  let count5 = 0
+  for (let i = d.hits.length - 1; i >= 0 && d.hits[i] > cutoff5; i--) count5 += 1
+  const count10 = d.hits.length
+
+  const cutoffAccept = now - SYNC_ACCEPT_WINDOW_MS
+  drop = 0
+  while (drop < d.accepted.length && d.accepted[drop] <= cutoffAccept) drop += 1
+  if (drop) d.accepted.splice(0, drop)
+
+  const over5 = count5 > SYNC_LIMIT_MAX
+  const over10 = count10 > SYNC_LIMIT_10S_MAX
+  const overAccept = SYNC_ACCEPT_MAX_10MIN > 0 && d.accepted.length >= SYNC_ACCEPT_MAX_10MIN
+  if (!over5 && !over10 && !overAccept) {
     d.strikes = 0
+    d.accepted.push(now)
     return 0
   }
   d.strikes = Math.min(d.strikes + 1, 16)
@@ -442,23 +514,41 @@ function isSyncLimited(deviceId, now) {
     SYNC_LIMIT_RETRY_AFTER * 2 ** (d.strikes - 1),
     SYNC_LIMIT_BACKOFF_MAX,
   )
-  if (now - d.loggedAt >= SYNC_LIMIT_WINDOW_MS) {
+  if (now - d.loggedAt >= SYNC_LIMIT_10S_WINDOW_MS) {
     d.loggedAt = now
     console.warn(
-      `[sync_limited] device=${deviceId} requests=${d.hits.length} window=${Math.round(
-        SYNC_LIMIT_WINDOW_MS / 1000,
-      )}s strikes=${d.strikes} retry_after=${retryAfter}s action=429`,
+      `[sync_limited] device=${deviceId} requests5s=${count5} requests10s=${count10} ` +
+        `accepted10m=${d.accepted.length} strikes=${d.strikes} retry_after=${retryAfter}s action=429`,
     )
   }
   return retryAfter
 }
 
 /**
- * 429 分支:不 readRawBody、不 parse、不 merge、不写盘。
- * 只 req.resume() 把已在途的 40KB 异步丢弃;不 await,429 仍立即返回。
- * 这是 2026-12-11 实测的折中:直接关连接会在 Caddy 侧偶发 broken pipe→502,
- * 而验收硬要求 5xx=0;resume 的代价只是 socket 读,不进应用内存、不做 JSON。
+ * 429:不 readRawBody、不 parse、不 merge、不写盘;响应头直接 Connection: close。
+ * 先写 head+body,延迟 SYNC_429_CLOSE_GRACE_MS 再 end:
+ * 给 Caddy 一点时间把在途 40KB 写完,避免上游提前断连造成 broken pipe→502。
+ * 这段时间不读 body、不占应用缓冲。
  */
+function send429WithoutReading(req, res, retryAfter) {
+  const payload = JSON.stringify({ error: '同步过于频繁,请稍后重试', retryAfter })
+  res.writeHead(429, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(payload),
+    'Retry-After': String(retryAfter),
+    Connection: 'close',
+  })
+  res.write(payload)
+  const timer = setTimeout(() => {
+    try {
+      res.end()
+    } catch {
+      /* socket 可能已被对端关掉 */
+    }
+  }, SYNC_429_CLOSE_GRACE_MS)
+  timer.unref?.()
+}
 
 function cacheDelete(key) {
   const v = syncCache.get(key)
@@ -746,17 +836,32 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/health') {
       const healthNow = Date.now()
       const perDevice = [...syncDevices.entries()]
-        .map(([id, d]) => ({
-          id,
-          name: scope.owner ? d.name ?? null : null,
-          total: d.total,
-          rps: deviceRps(d, healthNow),
-          limited: d.limited,
-          dedup: d.dedup,
-          merged: d.merged,
-          lastAt: d.lastAt ? new Date(d.lastAt).toISOString() : null,
-        }))
+        .map(([id, d]) => {
+          const lastRps = d.lastRps || deviceRps(d, healthNow)
+          return {
+            id,
+            name: scope.owner ? d.name ?? null : null,
+            total: d.total,
+            lastRps,
+            rps: lastRps,
+            limited: d.limited,
+            dedup: d.dedup,
+            merged: d.merged,
+            lastAt: d.lastAt ? new Date(d.lastAt).toISOString() : null,
+            lastDigestDiff: d.lastDigestDiff ?? null,
+          }
+        })
         .sort((a, b) => b.total - a.total)
+      const limitedTop = [...perDevice]
+        .filter((d) => d.limited > 0)
+        .sort((a, b) => b.limited - a.limited)
+        .slice(0, 5)
+        .map(({ id, limited, lastRps, lastAt }) => ({ id, limited, lastRps, lastAt }))
+      const accepted = syncStats.dedup + syncStats.merged
+      const dedupePct = accepted ? Math.round((syncStats.dedup / accepted) * 1000) / 10 : 0
+      const dedupePctOfTotal = syncStats.total
+        ? Math.round((syncStats.dedup / syncStats.total) * 1000) / 10
+        : 0
       return send(res, 200, {
         ok: true,
         owner: scope.owner,
@@ -773,19 +878,27 @@ const server = http.createServer(async (req, res) => {
         limited: syncStats.limited,
         limitMax: SYNC_LIMIT_MAX,
         limitWindowMs: SYNC_LIMIT_WINDOW_MS,
+        limit10sMax: SYNC_LIMIT_10S_MAX,
+        limit10minMax: SYNC_ACCEPT_MAX_10MIN,
         retryAfterS: SYNC_LIMIT_RETRY_AFTER,
         limitBackoffMaxS: SYNC_LIMIT_BACKOFF_MAX,
+        dedupePct,
+        dedupePctOfTotal,
         // per-device 速率:按最近 rpsWindowMs 的请求时间戳计算;429 也计入。
         sync_per_device: perDevice,
         devices: perDevice,
+        limitedTop,
         sync: {
           ...syncStats,
-          dedupePct: syncStats.total ? Math.round((syncStats.dedup / syncStats.total) * 1000) / 10 : 0,
+          dedupePct,
+          dedupePctOfTotal,
           windowMs: SYNC_DEDUPE_MS,
           rpsWarnThreshold: SYNC_RPS_WARN,
           rpsWindowMs: SYNC_RPS_WINDOW_MS,
           limitMax: SYNC_LIMIT_MAX,
           limitWindowMs: SYNC_LIMIT_WINDOW_MS,
+          limit10sMax: SYNC_LIMIT_10S_MAX,
+          limit10minMax: SYNC_ACCEPT_MAX_10MIN,
           retryAfterS: SYNC_LIMIT_RETRY_AFTER,
           limitBackoffMaxS: SYNC_LIMIT_BACKOFF_MAX,
         },
@@ -861,8 +974,8 @@ const server = http.createServer(async (req, res) => {
       syncStats.total += 1
       syncStats.lastSyncAt = new Date(now).toISOString()
 
-      // 同一设备 5s 内只放行 1 次:直接 429,不 parse、不 merge、不写盘。
-      // body 仅 req.resume() 异步丢弃;限流键用 Bearer 设备 id
+      // 同一设备 5s 内只放行 1 次(10s >6 次也 429):不 parse、不 merge、不写盘。
+      // 429 直接 Connection: close;限流键用 Bearer 设备 id
       // (浏览器 owner cookie 没有稳定设备键,不做限流)。
       // 被拒绝的请求也计入窗口,持续风暴时设备会一直 429,直到安静满一个窗口。
       const authId = scope.device?.id ? String(scope.device.id).slice(0, 80) : null
@@ -873,15 +986,7 @@ const server = http.createServer(async (req, res) => {
       if (retryAfter > 0) {
         syncStats.limited += 1
         if (deviceStat) deviceStat.limited += 1
-        // 不 parse、不 merge;只把已在途的 body 异步排掉,避免 Caddy 写 40KB 时
-        // broken pipe→502。注意这里不 await,429 仍然立即返回。
-        req.resume()
-        return send(
-          res,
-          429,
-          { error: '同步过于频繁,请稍后重试', retryAfter },
-          { 'Retry-After': String(retryAfter) },
-        )
+        return send429WithoutReading(req, res, retryAfter)
       }
 
       const raw = await readRawBody(req)
@@ -909,7 +1014,33 @@ const server = http.createServer(async (req, res) => {
       // 客户端每次附加的 syncedAt/ts 等顶层元数据不再把缓存冲掉。
       const key = stateDigest(state)
 
-      /** 命中条件:同规范化 state、5s 内、且数据文件没被别的端点改过。 */
+      // 差异探针:同一设备相邻两次 digest 不同时,打印到底哪些字段在游走。
+      // 只打印路径,不打印内容;每设备最多 10s 一条。真实客户端复发时靠它定名。
+      if (SYNC_DEBUG && deviceId) {
+        const prev = syncLastState.get(deviceId)
+        if (prev) {
+          const paths = []
+          stateDiffPaths(prev.state, state, 'state', paths)
+          if (paths.length) {
+            rateStat.lastDigestDiff = paths.slice(0, 16)
+            if (now - (rateStat.debugLoggedAt || 0) >= 10000) {
+              rateStat.debugLoggedAt = now
+              console.warn(
+                `[sync_digest_diff] device=${deviceId} digest=${
+                  prev.key === key ? 'same' : 'changed'
+                } paths=${paths.join(',')}`,
+              )
+            }
+          }
+        }
+        syncLastState.set(deviceId, { key, state, at: now })
+        if (syncLastState.size > 256) {
+          const oldest = syncLastState.keys().next().value
+          if (oldest !== undefined) syncLastState.delete(oldest)
+        }
+      }
+
+      /** 命中条件:同规范化 state、10 分钟内、且数据文件没被别的端点改过。 */
       const lookup = () => {
         if (SYNC_DEDUPE_MS <= 0) return null
         const c = syncCache.get(key)
@@ -919,9 +1050,9 @@ const server = http.createServer(async (req, res) => {
         return null
       }
 
-      // 同一份逻辑 state,5s 内且 todos.json 没被别人改过 → 去重。
+      // 同一份逻辑 state,10 分钟内且 todos.json 没被别人改过 → 去重。
       // 命中时把缓存时间滑到 now:持续同 state 的推送只真正 merge 一次,
-      // 不会每 5s 因为 TTL 到期再 parse+merge 一遍。
+      // 不会因为 TTL 到期再 parse+merge 一遍。
       const pre = lookup()
       if (pre) {
         syncStats.dedup += 1
