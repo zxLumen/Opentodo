@@ -472,7 +472,7 @@ test('/api/sync:默认单设备 1 次/5s,第二次立即 429 且不读 body/不�
     })
     assert.equal(limited.status, 429)
     assert.equal(limited.headers.get('retry-after'), '60')
-    assert.equal(limited.headers.get('connection'), 'close')
+    assert.notEqual(limited.headers.get('connection'), 'close')
     assert.equal((await limited.json()).retryAfter, 60)
 
     assert.equal(fileHash(file), hash0)

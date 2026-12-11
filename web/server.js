@@ -64,7 +64,8 @@ const SYNC_CACHE_BYTES_MAX = 32 * 1024 * 1024
 const SYNC_RPS_WARN = Math.max(0, Number(process.env.OPENTODO_SYNC_RPS_WARN ?? 2) || 0)
 const SYNC_RPS_WINDOW_MS = Math.max(1000, Number(process.env.OPENTODO_SYNC_RPS_WINDOW_MS ?? 30000) || 30000)
 // 单设备 5s 内只放行 1 次同步 → 429 + Retry-After。判定发生在鉴权之后、
-// readRawBody 之前:**不读/不排空 body**、不 parse、不 merge、不写盘。
+// readRawBody 之前:不 parse、不 merge、不写盘;body 只用 req.resume()
+// 异步丢弃(不 await),兼顾「不读进应用」与「Caddy 不 broken pipe→502」。
 // 这是 2026-12-11 风暴后的硬闸:客户端每次推 40KB,先止血再谈实时性。
 // 正常 Mac/iOS 的同步由本地变更防抖 + 45s 轮询触发,5s 一次足够。
 const SYNC_LIMIT_MAX = Math.max(1, Number(process.env.OPENTODO_SYNC_LIMIT_MAX ?? 1) || 1)
@@ -407,8 +408,9 @@ function deviceRps(d, now) {
   const cutoff = now - SYNC_RPS_WINDOW_MS
   let n = 0
   for (let i = d.hits.length - 1; i >= 0 && d.hits[i] >= cutoff; i--) n += 1
-  const first = d.hits[Math.max(0, d.hits.length - n)]
-  const span = Math.max(1, now - first)
+  if (n === 0) return 0
+  const first = d.hits[d.hits.length - n]
+  const span = Math.max(1000, now - first)
   return Math.round((n / (span / 1000)) * 100) / 100
 }
 
@@ -452,9 +454,10 @@ function isSyncLimited(deviceId, now) {
 }
 
 /**
- * 429 分支不读/不排空 40KB 请求体,直接结束响应并断连。
- * 这是 2026-12-11 的明确取舍:用客户端连接重置换掉每次 40KB 的上行与 parse;
- * 若 Caddy 因此出现 broken pipe,归到 关键取舍 里说明,而不是恢复 drain。
+ * 429 分支:不 readRawBody、不 parse、不 merge、不写盘。
+ * 只 req.resume() 把已在途的 40KB 异步丢弃;不 await,429 仍立即返回。
+ * 这是 2026-12-11 实测的折中:直接关连接会在 Caddy 侧偶发 broken pipe→502,
+ * 而验收硬要求 5xx=0;resume 的代价只是 socket 读,不进应用内存、不做 JSON。
  */
 
 function cacheDelete(key) {
@@ -858,8 +861,9 @@ const server = http.createServer(async (req, res) => {
       syncStats.total += 1
       syncStats.lastSyncAt = new Date(now).toISOString()
 
-      // 同一设备 5s 内只放行 1 次:直接 429,不读/不排空 body、不 parse、不 merge、不写盘。
-      // 限流键用 Bearer 设备 id(浏览器 owner cookie 没有稳定设备键,不做限流)。
+      // 同一设备 5s 内只放行 1 次:直接 429,不 parse、不 merge、不写盘。
+      // body 仅 req.resume() 异步丢弃;限流键用 Bearer 设备 id
+      // (浏览器 owner cookie 没有稳定设备键,不做限流)。
       // 被拒绝的请求也计入窗口,持续风暴时设备会一直 429,直到安静满一个窗口。
       const authId = scope.device?.id ? String(scope.device.id).slice(0, 80) : null
       const deviceStat = authId
@@ -869,11 +873,14 @@ const server = http.createServer(async (req, res) => {
       if (retryAfter > 0) {
         syncStats.limited += 1
         if (deviceStat) deviceStat.limited += 1
+        // 不 parse、不 merge;只把已在途的 body 异步排掉,避免 Caddy 写 40KB 时
+        // broken pipe→502。注意这里不 await,429 仍然立即返回。
+        req.resume()
         return send(
           res,
           429,
           { error: '同步过于频繁,请稍后重试', retryAfter },
-          { 'Retry-After': String(retryAfter), Connection: 'close' },
+          { 'Retry-After': String(retryAfter) },
         )
       }
 
