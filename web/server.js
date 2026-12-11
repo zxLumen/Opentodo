@@ -51,10 +51,12 @@ const OWNER_FILE = process.env.OPENTODO_FILE || path.join(DATA_DIR, 'todos.json'
 process.env.OPENTODO_FILE = OWNER_FILE
 // 访客是否也能用 AI(走站长配的 provider/model/密钥)。默认**允许**;`OPENTODO_VISITOR_AI=0` 关闭。
 const VISITOR_AI = process.env.OPENTODO_VISITOR_AI !== '0'
-// 同一设备 + 同一份完整 state 的去重窗口。0 = 关闭(退回旧行为)。
+// 同一份规范化 state 的去重窗口。0 = 关闭(退回旧行为)。
 // 客户端若每 200ms 全量推一次,服务端只做第一次合并,其余直接复用上次响应:
 // 不读文件、不拿锁、不写盘、不做 merge。
-const SYNC_DEDUPE_MS = Math.max(0, Number(process.env.OPENTODO_SYNC_DEDUPE_MS ?? 5000) || 0)
+// 注意:必须**长于**单设备限流窗口(5s),否则 1 次/5s 的客户端每次都被 429,
+// 放行时缓存刚好过期,dedup 又会恒为 0。这里给 30s;命中会滑动续期。
+const SYNC_DEDUPE_MS = Math.max(0, Number(process.env.OPENTODO_SYNC_DEDUPE_MS ?? 30000) || 0)
 const SYNC_CACHE_MAX = 128
 const SYNC_CACHE_BYTES_MAX = 32 * 1024 * 1024
 // 单设备持续 >2 rps 只记 warn(30s 窗口),**不返回 429、不吊销 token**:

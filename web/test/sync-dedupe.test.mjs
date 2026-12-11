@@ -493,3 +493,47 @@ test('/api/sync:默认单设备 1 次/5s,第二次立即 429 且不读 body/不�
     assert.equal(dev.name, 'rate-1-per-5s')
   })
 })
+
+test('/api/sync:1 次/5s 下第 2 次放行仍能命中 30s 去重缓存', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentodo-sync-file-'))
+  const file = path.join(dir, 'todos.json')
+  fs.writeFileSync(file, JSON.stringify(fixture(), null, 2))
+  const hash0 = fileHash(file)
+
+  await withServer(
+    file,
+    async (base) => {
+      const pairRes = await fetch(`${base}/api/devices/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...COOKIE },
+        body: JSON.stringify({ ownerToken: 'test-owner', name: 'slow-dedup' }),
+      })
+      const { deviceId, deviceToken } = await pairRes.json()
+      const headers = {
+        'Content-Type': 'application/json',
+        ...COOKIE,
+        authorization: `Bearer ${deviceToken}`,
+      }
+      const sendSync = (state) =>
+        fetch(`${base}/api/sync`, { method: 'POST', headers, body: JSON.stringify({ deviceId, state }) })
+
+      const first = await sendSync({ ...fixture(), syncedAt: '2026-01-01T00:00:00.000Z' })
+      assert.equal(first.status, 200)
+      assert.equal(first.headers.get('x-opentodo-dedup'), '0')
+      await first.arrayBuffer()
+
+      // 等过 5s 限流窗口;去重窗口默认 30s,应仍命中而不是重新 merge
+      await new Promise((r) => setTimeout(r, 5200))
+      const second = await sendSync({ ...fixture(), syncedAt: '2026-01-01T00:00:05.200Z' })
+      assert.equal(second.status, 200)
+      assert.equal(second.headers.get('x-opentodo-dedup'), '1')
+      assert.equal((await second.json()).changed, false)
+
+      assert.equal(fileHash(file), hash0)
+      const health = await (await fetch(`${base}/api/health`)).json()
+      assert.equal(health.sync_merged, 1)
+      assert.equal(health.sync_dedup, 1)
+    },
+    { OPENTODO_SYNC_DEDUPE_MS: '30000' },
+  )
+})
